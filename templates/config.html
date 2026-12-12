@@ -195,74 +195,28 @@ proxy_set_header X-Forwarded-Host $host;</pre>
                 <p class="text-muted small">
                     Permet d'utiliser un bouton <strong>« Analyse IA »</strong> sur chaque boîte pour demander à un
                     modèle de langage d'expliquer le scénario le plus probable à partir des connexions et du journal
-                    d'audit déjà collectés, avec des recommandations. Trois fournisseurs compatibles, tous facultatifs :
-                    <strong>Groq</strong>, <strong>NVIDIA</strong> et <strong>Ollama</strong> (local). Chacun peut avoir
-                    plusieurs modèles enregistrés, avec le nom de votre choix — ils apparaissent tous dans le menu
-                    déroulant de <code>/boite/x</code>, avec l'étoile (<i class="bi bi-star-fill text-warning"></i>) sur
-                    le modèle par défaut. En cas d'échec du modèle choisi, les autres fournisseurs configurés sont
-                    essayés automatiquement en repli.
+                    d'audit déjà collectés, avec des recommandations. L'IA passe par l'<strong>API Ville (APM)</strong>, avec
+                    la clé APM renseignée dans la section « API Ville » (droit <code>ai_query</code>) : aucune clé de
+                    fournisseur n'est gérée ici. L'APM choisit le modèle et bascule seul sur un autre en cas d'échec.
+                    Vous pouvez enregistrer des modèles précis de l'APM (voir <code>/api/v1/ai/models</code>) ; ils
+                    apparaissent dans le menu déroulant de <code>/boite/x</code>, l'étoile
+                    (<i class="bi bi-star-fill text-warning"></i>) marquant le modèle par défaut.
                 </p>
                 <form method="POST" id="ai-config-form">
-                    <h6 class="text-success"><i class="bi bi-1-circle"></i> Groq</h6>
-                    <p class="text-muted small">Clé disponible sur <a href="https://console.groq.com/keys" target="_blank">console.groq.com/keys</a> (gratuit).</p>
+                    <h6 class="text-success"><i class="bi bi-diagram-3"></i> API Ville (APM)</h6>
+                    {% if apm_ai_ready %}
+                    <div class="form-text text-success mb-2"><i class="bi bi-check-circle"></i> API Ville configurée : l'analyse IA est disponible.</div>
+                    {% else %}
+                    <div class="alert alert-warning py-1 px-2 small">Renseignez l'URL et la clé de l'API Ville pour activer l'analyse IA.</div>
+                    {% endif %}
                     <div class="mb-3">
-                        <label for="groq_api_key" class="form-label">Clé API Groq</label>
-                        <input type="password" class="form-control" id="groq_api_key" name="groq_api_key" placeholder="{% if groq_api_key_set %}•••••••• (laisser vide pour conserver la clé actuelle){% else %}Saisir la clé API (gsk_...)...{% endif %}">
-                        {% if groq_api_key_set %}
-                        <div class="form-text text-success"><i class="bi bi-check-circle"></i> Une clé est déjà enregistrée.</div>
-                        {% endif %}
-                    </div>
-                    <div class="mb-3">
-                        <div class="form-text mb-2">
-                            Exemples d'identifiants Groq : <code>{{ groq_available_models|join('</code>, <code>')|safe }}</code>
-                        </div>
-                        <div id="models-block-groq" data-provider="groq"></div>
-                    </div>
-
-                    <hr>
-                    <h6 class="text-success"><i class="bi bi-2-circle"></i> NVIDIA</h6>
-                    <p class="text-muted small">
-                        Clé disponible sur <a href="https://build.nvidia.com" target="_blank">build.nvidia.com</a> (gratuit).
-                        Catalogue de 100+ modèles sur <a href="https://build.nvidia.com/models" target="_blank">build.nvidia.com/models</a> —
-                        copiez l'identifiant du modèle choisi (ex. <code>{{ nvidia_default_model }}</code>).
-                    </p>
-                    <div class="mb-3">
-                        <label for="nvidia_api_key" class="form-label">Clé API NVIDIA</label>
-                        <input type="password" class="form-control" id="nvidia_api_key" name="nvidia_api_key" placeholder="{% if nvidia_api_key_set %}•••••••• (laisser vide pour conserver la clé actuelle){% else %}Saisir la clé API (nvapi-...)...{% endif %}">
-                        {% if nvidia_api_key_set %}
-                        <div class="form-text text-success"><i class="bi bi-check-circle"></i> Une clé est déjà enregistrée.</div>
-                        {% endif %}
-                    </div>
-                    <div class="mb-3">
-                        <div id="models-block-nvidia" data-provider="nvidia"></div>
-                    </div>
-
-                    <hr>
-                    <h6 class="text-success"><i class="bi bi-mic"></i> Ollama (local)</h6>
-                    <p class="text-muted small">
-                        Instance locale Ollama. Pas de clé API requise.
-                        <a href="https://ollama.ai" target="_blank">https://ollama.ai</a>.
-                    </p>
-                    <div class="mb-3">
-                        <label for="ollama_enabled" class="form-label">Activé</label>
-                        <select class="form-select form-select-sm" id="ollama_enabled" name="ollama_enabled">
-                            <option value="1"{% if ollama_enabled == '1' %} selected{% endif %}>Oui</option>
-                            <option value="0"{% if ollama_enabled == '0' %} selected{% endif %}>Non</option>
-                        </select>
-                    </div>
-                    <div class="mb-3">
-                        <label for="ollama_url" class="form-label">URL Ollama</label>
-                        <input type="text" class="form-control" id="ollama_url" name="ollama_url" placeholder="http://localhost:11434"
-                               value="{{ ollama_url }}">
-                        <div class="form-text">Exemple : <code>http://localhost:11434</code></div>
-                    </div>
-                    <div class="mb-3">
-                        <div id="models-block-ollama" data-provider="ollama"></div>
+                        <div class="form-text mb-2">Sans modèle enregistré, l'APM utilise son modèle par défaut.</div>
+                        <div id="models-block-apm" data-provider="apm"></div>
                     </div>
 
                     <hr>
                     <div class="mb-3">
-                        <label for="groq_prompt_template" class="form-label">Prompt d'analyse (commun à tous les fournisseurs)</label>
+                        <label for="groq_prompt_template" class="form-label">Prompt d'analyse</label>
                         <textarea class="form-control" id="groq_prompt_template" name="groq_prompt_template" rows="12" style="font-family: monospace; font-size: 0.85em;">{{ groq_prompt_template }}</textarea>
                         <div class="form-text">
                             Variables disponibles, remplacées automatiquement : <code>{{ '{{email}}' }}</code>,
@@ -272,9 +226,7 @@ proxy_set_header X-Forwarded-Host $host;</pre>
                             <code>{{ '{{dsi_actions}}' }}</code> (actions de remédiation déjà saisies sur la fiche de la boîte).
                         </div>
                     </div>
-                    <input type="hidden" name="groq_models_json" id="groq_models_json">
-                    <input type="hidden" name="nvidia_models_json" id="nvidia_models_json">
-                    <input type="hidden" name="ollama_models_json" id="ollama_models_json">
+                    <input type="hidden" name="apm_models_json" id="apm_models_json">
                     <input type="hidden" name="ai_default_model" id="ai_default_model_input" value="{{ ai_default_model_key }}">
                     <button type="submit" class="btn btn-success">
                         <i class="bi bi-check-lg"></i> Enregistrer
@@ -288,13 +240,11 @@ proxy_set_header X-Forwarded-Host $host;</pre>
         // Etat tenu en mémoire côté JS, synchronisé vers un champ caché JSON par fournisseur
         // à chaque modification ; le formulaire classique fait le reste (POST + rechargement).
         var AI_MODELS = {
-            groq: {{ groq_models_list | tojson }},
-            nvidia: {{ nvidia_models_list | tojson }},
-            ollama: {{ ollama_models_list | tojson }}
+            apm: {{ apm_models_list | tojson }}
         };
         var AI_DEFAULT_KEY = {{ ai_default_model_key | tojson }};
-        var AI_EDITING = { groq: null, nvidia: null, ollama: null };
-        var AI_PROVIDER_LABELS = { groq: 'Groq', nvidia: 'NVIDIA', ollama: 'Ollama' };
+        var AI_EDITING = { apm: null };
+        var AI_PROVIDER_LABELS = { apm: 'API Ville (APM)' };
 
         function aiEscapeHtml(s) {
             return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
@@ -416,11 +366,6 @@ proxy_set_header X-Forwarded-Host $host;</pre>
             resultDiv.style.display = 'block';
             resultDiv.innerHTML = '<div class="alert alert-info py-1 px-2 mb-1 small">Test de « ' + aiEscapeHtml(m.name) + ' » en cours… (peut prendre quelques secondes)</div>';
             var payload = { provider: provider, model: m.model };
-            if (provider === 'ollama') {
-                payload.url = document.getElementById('ollama_url').value.trim();
-            } else {
-                payload.api_key = document.getElementById(provider + '_api_key').value.trim();
-            }
             fetch('{{ url_for("test_api_ai_model") }}', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -433,7 +378,7 @@ proxy_set_header X-Forwarded-Host $host;</pre>
             });
         }
 
-        ['groq', 'nvidia', 'ollama'].forEach(renderAiModelsBlock);
+        ['apm'].forEach(renderAiModelsBlock);
         </script>
 
         <div class="card mt-4">

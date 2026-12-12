@@ -3751,7 +3751,13 @@ def _parse_models(text):
 OLLAMA_DEFAULT_URL = 'http://10.103.130.166:11434'
 OLLAMA_DEFAULT_MODEL = 'gemma4:e4b'
 
-PROVIDER_LABELS = {'groq': 'Groq', 'nvidia': 'NVIDIA', 'ollama': 'Ollama'}
+PROVIDER_LABELS = {'apm': 'API Ville (APM)', 'groq': 'Groq', 'nvidia': 'NVIDIA', 'ollama': 'Ollama'}
+
+# L'IA passe exclusivement par l'API Ville (APM, /api/v1/ai/query) avec la clé APM de
+# l'application (config api_ville_url / api_ville_token, droit ai_query) : plus aucune clé
+# Groq ou NVIDIA propre à Analyse-mail. C'est l'APM qui choisit le fournisseur et bascule
+# en cas d'échec. Groq / NVIDIA / Ollama restent nommés ci-dessus pour lire l'historique.
+AI_PROVIDERS = ('apm',)
 
 # ----------------------------------------------------------------------------
 # Gestion "plusieurs modèles par fournisseur" : chaque fournisseur (Groq, NVIDIA,
@@ -3796,6 +3802,10 @@ def _save_provider_models(provider, models):
 
 
 def _provider_active(provider):
+    if provider == 'apm':
+        return bool(get_config('api_ville_url', '') and get_config('api_ville_token', ''))
+    if provider not in AI_PROVIDERS:
+        return False
     if provider == 'groq':
         return bool(get_config('groq_api_key', ''))
     if provider == 'nvidia':
@@ -3814,16 +3824,17 @@ def get_all_ai_models():
     default_key = get_config('ai_default_model', '')
 
     all_models = []
-    for provider in ('groq', 'nvidia', 'ollama'):
+    for provider in AI_PROVIDERS:
         active = _provider_active(provider)
         models = _load_provider_models(provider)
         if not models:
             fallback_model = {
+                'apm': '',
                 'groq': get_config('groq_model', '') or GROQ_DEFAULT_MODEL,
                 'nvidia': get_config('nvidia_model', '') or NVIDIA_DEFAULT_MODEL,
                 'ollama': get_config('ollama_model', '') or OLLAMA_DEFAULT_MODEL,
             }[provider]
-            models = [{'id': 'default', 'name': PROVIDER_LABELS[provider], 'model': fallback_model}]
+            models = [{'id': 'default', 'name': "Modèle par défaut de l'APM" if provider == 'apm' else PROVIDER_LABELS[provider], 'model': fallback_model}]
         for m in models:
             key = f"{provider}:{m['id']}"
             all_models.append({
@@ -4026,6 +4037,44 @@ def call_ollama_chat(prompt, url=None, model=None, timeout=120):
     return _call_openai_compatible_chat(ollama_api_url, 'ollama', model, prompt, timeout, 'Ollama')
 
 
+def call_apm_chat(prompt, model=None, timeout=180):
+    """Interroge l'IA via l'API Ville (APM) : POST {api_ville_url}/api/v1/ai/query avec la clé
+    APM de l'application (droit ai_query). Retourne (texte, libellé du fournisseur, modèle)."""
+    import ssl
+    import urllib.request
+    import urllib.error
+    api_url = get_config('api_ville_url', '').rstrip('/')
+    token = get_config('api_ville_token', '')
+    if not api_url or not token:
+        raise RuntimeError('API Ville (APM) non configurée (URL ou clé manquante)')
+    body = {'prompt': prompt, 'max_tokens': 4000, 'temperature': 0.3}
+    if model:
+        body['model'] = model
+    req = urllib.request.Request(api_url + '/api/v1/ai/query', data=json.dumps(body).encode('utf-8'), method='POST',
+                                 headers={'X-API-KEY': token, 'Content-Type': 'application/json', 'Accept': 'application/json'})
+    ctx = ssl.create_default_context()
+    if get_config('api_verify_ssl', 'True') in ('False', 'false', '0'):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as response:
+            data = json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', errors='replace')
+        try:
+            msg = json.loads(raw).get('error') or raw
+        except Exception:
+            msg = raw
+        raise RuntimeError(f'Erreur API Ville / IA (HTTP {e.code}) : {msg}')
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Erreur réseau vers l'API Ville : {e.reason}")
+    text = data.get('response') or ''
+    if not text.strip():
+        raise RuntimeError('Réponse IA vide (API Ville)')
+    label = 'APM' + (f" · {data['provider_label']}" if data.get('provider_label') else '')
+    return text, label, data.get('model') or model or ''
+
+
 def run_ai_analysis(bid, preferred_model_key=None):
     """Construit le prompt pour la boite et interroge l'IA : essaie d'abord le modèle
     précis choisi par l'utilisateur (ex: 'nvidia:ab12cd34', voir get_all_ai_models), puis
@@ -4036,7 +4085,7 @@ def run_ai_analysis(bid, preferred_model_key=None):
     all_models = get_all_ai_models()
     active_models = [m for m in all_models if m['active']]
     if not active_models:
-        raise RuntimeError('Aucun fournisseur IA configuré (Groq, NVIDIA ou Ollama)')
+        raise RuntimeError("IA indisponible : l'API Ville (APM) n'est pas configurée")
 
     # Ordre d'essai : le modèle demandé en premier (s'il existe et que son fournisseur est
     # actif), puis le premier modèle configuré de chaque autre fournisseur actif, en repli.
@@ -4047,7 +4096,7 @@ def run_ai_analysis(bid, preferred_model_key=None):
         if chosen:
             ordered.append(chosen)
             seen_providers.add(chosen['provider'])
-    for provider in ('groq', 'nvidia', 'ollama'):
+    for provider in AI_PROVIDERS:
         if provider in seen_providers:
             continue
         candidates = [m for m in active_models if m['provider'] == provider]
@@ -4063,7 +4112,9 @@ def run_ai_analysis(bid, preferred_model_key=None):
     errors = []
     for m in ordered:
         try:
-            if m['provider'] == 'groq':
+            if m['provider'] == 'apm':
+                return call_apm_chat(prompt, model=m['model'] or None)
+            elif m['provider'] == 'groq':
                 return call_groq_chat(prompt, api_key=groq_key, model=m['model']), 'Groq', m['model']
             elif m['provider'] == 'nvidia':
                 return call_nvidia_chat(prompt, api_key=nvidia_key, model=m['model']), 'NVIDIA', m['model']
@@ -4692,8 +4743,8 @@ def escalate_to_incident(email, score, verdict, findings_summary):
     for err in errors:
         add_log('ERROR', 'GRAPH', f'Erreur import Microsoft Graph (auto) pour {email}', err, bid)
 
-    # Analyse IA, si un fournisseur (Groq ou NVIDIA) est configure.
-    if get_config('groq_api_key', '') or get_config('nvidia_api_key', ''):
+    # Analyse IA, si l'API Ville (APM) est configuree.
+    if any(m['active'] for m in get_all_ai_models()):
         try:
             result_text, provider, model = run_ai_analysis(bid)
             now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -6612,21 +6663,12 @@ def config():
             set_config('public_base_url', request.form.get('public_base_url', '').strip())
             _graph_token_cache['token'] = None
             flash('Configuration Microsoft Graph enregistrée avec succès')
-        elif 'groq_api_key' in request.form or 'nvidia_api_key' in request.form:
-            # Ne pas ecraser les cles existantes si les champs sont laisses vides (meme
-            # logique que pour le secret Graph : evite d'effacer accidentellement une cle
-            # deja enregistre lors d'une simple mise a jour du modele/prompt).
-            # ON NE SAUVEGARDE LA CLE QUE SI ELLE A UNE VALEUR REELLE (non vide)
-            new_groq_key = request.form.get('groq_api_key', '')
-            if new_groq_key:
-                set_config('groq_api_key', new_groq_key.strip())
-            new_nvidia_key = request.form.get('nvidia_api_key', '')
-            if new_nvidia_key:
-                set_config('nvidia_api_key', new_nvidia_key.strip())
+        elif 'apm_models_json' in request.form:
+            # IA via l'API Ville (APM) : plus de clé propre (Groq / NVIDIA) à enregistrer ici.
 
             # Listes de modèles (une par fournisseur), construites côté client en JSON par
             # la page de configuration : [{'id':..., 'name':..., 'model':...}, ...].
-            for provider in ('groq', 'nvidia', 'ollama'):
+            for provider in AI_PROVIDERS:
                 raw = request.form.get(f'{provider}_models_json', '').strip()
                 if not raw:
                     continue
@@ -6654,15 +6696,6 @@ def config():
             new_default = request.form.get('ai_default_model', '').strip()
             if new_default:
                 set_config('ai_default_model', new_default)
-
-            # Ollama : activation + URL (dans le meme formulaire que Groq/NVIDIA)
-            new_ollama_enabled = request.form.get('ollama_enabled', '')
-            if new_ollama_enabled not in ('0', '1'):
-                new_ollama_enabled = '1'
-            set_config('ollama_enabled', new_ollama_enabled)
-            new_ollama_url = request.form.get('ollama_url', '')
-            if new_ollama_url:
-                set_config('ollama_url', new_ollama_url.strip())
 
             # Ne pas ecraser le prompt si vide
             new_prompt = request.form.get('groq_prompt_template', '').strip()
@@ -6714,26 +6747,17 @@ def config():
         public_base_url=get_config('public_base_url', ''),
         microsoft_redirect_uri=_microsoft_redirect_uri(),
         microsoft_redirect_uri_auto=url_for('microsoft_callback', _external=True),
-        groq_api_key_set=bool(get_config('groq_api_key', '')),
-        groq_default_model=GROQ_DEFAULT_MODEL,
-        groq_available_models=GROQ_AVAILABLE_MODELS,
-        nvidia_api_key_set=bool(get_config('nvidia_api_key', '')),
-        nvidia_default_model=NVIDIA_DEFAULT_MODEL,
+        apm_ai_ready=_provider_active('apm'),
         groq_prompt_template=get_config('groq_prompt_template', '') or GROQ_DEFAULT_PROMPT_TEMPLATE,
         teams_webhook_url=get_config('teams_webhook_url', ''),
         teams_alert_score_threshold=get_teams_alert_threshold(),
         abuseipdb_api_key_set=bool(get_config('abuseipdb_api_key', '')),
         rh_studio_url=get_config('rh_studio_url', ''),
         rh_studio_api_key_set=bool(get_config('rh_studio_api_key', '')),
-        ollama_enabled=get_config('ollama_enabled', '1'),
-        ollama_url=get_config('ollama_url', '') or OLLAMA_DEFAULT_URL,
-        ollama_default_model=OLLAMA_DEFAULT_MODEL,
         # Modèles multiples : chaque fournisseur a sa propre liste [{'id','name','model'}, ...],
         # rendue en JSON pour l'initialisation JS de la page (édition/suppression/test en direct)
         # et en objets Python pour l'affichage serveur initial (pas de flash de contenu vide).
-        groq_models_list=_load_provider_models('groq'),
-        nvidia_models_list=_load_provider_models('nvidia'),
-        ollama_models_list=_load_provider_models('ollama'),
+        apm_models_list=_load_provider_models('apm'),
         ai_default_model_key=next((m['key'] for m in get_all_ai_models() if m['is_default']), ''))
 
 @app.route('/api/diag/proxy-headers')
@@ -6779,12 +6803,15 @@ def test_api_ai_model():
     data = request.get_json(silent=True) or {}
     provider = (data.get('provider') or '').strip().lower()
     model = (data.get('model') or '').strip()
-    if provider not in ('groq', 'nvidia', 'ollama'):
+    if provider not in AI_PROVIDERS:
         return jsonify({'success': False, 'message': 'Fournisseur inconnu'}), 400
-    if not model:
-        return jsonify({'success': False, 'message': "Identifiant technique du modèle manquant"}), 400
 
     try:
+        if provider == 'apm':
+            reply, label, used = call_apm_chat("Réponds uniquement par : OK", model=model or None, timeout=60)
+            return jsonify({'success': True, 'message': f"{label} — modèle « {used or 'par défaut'} » opérationnel, réponse : {reply.strip()[:200]}"})
+        if not model:
+            return jsonify({'success': False, 'message': "Identifiant technique du modèle manquant"}), 400
         if provider == 'groq':
             api_key = (data.get('api_key') or '').strip() or get_config('groq_api_key', '')
             if not api_key:

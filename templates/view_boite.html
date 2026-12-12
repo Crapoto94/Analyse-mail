@@ -95,7 +95,7 @@
             {% if ai_models|length > 1 %}
             <select name="model_key" class="form-select form-select-sm w-auto"
                     title="Modèle IA utilisé (les autres fournisseurs configurés servent de repli automatique en cas d'échec)">
-                {% for provider, label in [('groq','Groq'), ('nvidia','NVIDIA'), ('ollama','Ollama')] %}
+                {% for provider, label in [('apm','API Ville (APM)')] %}
                 {% set provider_models = ai_models|selectattr('provider','equalto', provider)|list %}
                 {% if provider_models %}
                 <optgroup label="{{ label }}">
