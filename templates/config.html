@@ -440,6 +440,10 @@ proxy_set_header X-Forwarded-Host $host;</pre>
                     signalement, à vérifier), <strong>vert en dessous de 25%</strong>. Une IP identifiée comme
                     hébergeur/datacenter ou VPN/proxy/Tor remonte au moins à l'orange même sans signalement — le type
                     d'infrastructure est déjà un signal en contexte d'investigation.<br>
+                    <strong>Par l'APM (recommandé)</strong> : si l'API Ville est configurée ci-dessus et que sa clé a le droit
+                    <code>reputation_ip</code>, la réputation est demandée à l'APM, qui détient la clé AbuseIPDB de la Ville, un
+                    cache et un quota communs à toutes les applications (une IP grillée y est gardée 30 jours, une IP saine
+                    revérifiée après 24 h). La clé ci-dessous ne sert alors qu'en secours, si l'APM ne fournit pas ce service.<br>
                     Ces données viennent de <a href="https://www.abuseipdb.com/" target="_blank">AbuseIPDB</a>
                     (clé gratuite sur <a href="https://www.abuseipdb.com/account/api" target="_blank">abuseipdb.com/account/api</a>,
                     1000 requêtes/jour — chaque IP est mise en cache 4h dans la base locale avant tout nouvel appel,

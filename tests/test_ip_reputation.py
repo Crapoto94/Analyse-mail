@@ -147,3 +147,86 @@ def test_fixed_line_isp_badge_shown_regardless_of_trust(app_module, client, monk
     payload = app_module.ip_reputation_payload('198.51.100.80')
     assert payload['is_trusted'] is True
     assert payload['is_fixed_line_isp'] is True
+
+
+# --- Reputation centralisee dans l'APM (/api/v1/reputation/ip/{ip}) -------------------------
+
+class _FakeResponse:
+    def __init__(self, body):
+        self._body = body.encode('utf-8')
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _set_apm(app_module, url='https://apm.exemple', token='cle-apm-fictive'):
+    app_module.set_config('api_ville_url', url)
+    app_module.set_config('api_ville_token', token)
+
+
+def test_reputation_via_apm_takes_priority(app_module, monkeypatch):
+    """APM configure : la reputation passe par l'APM (cle APM, fraicheur decidee par l'APM), jamais
+    par la cle AbuseIPDB directe, meme si elle est encore enregistree."""
+    import json, urllib.request
+    _set_apm(app_module)
+    app_module.set_config('abuseipdb_api_key', 'cle-directe-fictive')
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append((req.full_url, req.headers.get('X-api-key')))
+        return _FakeResponse(json.dumps({'data': {'ipAddress': '198.51.100.7', 'abuseConfidenceScore': 80, 'usageType': 'Data Center'},
+                                         'apm': {'source': 'cache'}}))
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setattr(app_module, '_fetch_abuseipdb', lambda ip, key: (_ for _ in ()).throw(
+        AssertionError('la cle directe ne doit pas servir quand l APM repond')))
+
+    data, via = app_module.fetch_ip_reputation_data('198.51.100.7')
+    assert via == 'apm'
+    assert data['abuseConfidenceScore'] == 80
+    assert seen == [('https://apm.exemple/api/v1/reputation/ip/198.51.100.7', 'cle-apm-fictive')]
+
+
+def test_apm_without_service_falls_back_to_direct_key(app_module, monkeypatch):
+    """APM sans le service (droit reputation_ip absent : 403) : repli sur la cle directe."""
+    import io, urllib.error, urllib.request
+    _set_apm(app_module)
+    app_module.set_config('abuseipdb_api_key', 'cle-directe-fictive')
+
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, io.BytesIO(b'{"error":"Permission missing"}'))
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setattr(app_module, '_fetch_abuseipdb', lambda ip, key: {'ipAddress': ip, 'abuseConfidenceScore': 5})
+
+    data, via = app_module.fetch_ip_reputation_data('198.51.100.8')
+    assert via == 'direct'
+    assert data['abuseConfidenceScore'] == 5
+
+
+def test_apm_quota_reached_never_bypassed(app_module, monkeypatch):
+    """Quota partage atteint (429) : erreur, jamais de contournement par la cle directe."""
+    import io, urllib.error, urllib.request
+    import pytest
+    _set_apm(app_module)
+    app_module.set_config('abuseipdb_api_key', 'cle-directe-fictive')
+
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 429, 'Too Many', {}, io.BytesIO(b'{"error":"Budget quotidien atteint"}'))
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setattr(app_module, '_fetch_abuseipdb', lambda ip, key: (_ for _ in ()).throw(
+        AssertionError('le quota partage ne doit jamais etre contourne')))
+
+    with pytest.raises(RuntimeError, match='Budget quotidien atteint'):
+        app_module.fetch_ip_reputation_data('198.51.100.9')
+
+
+def test_no_source_configured_means_heuristic(app_module):
+    app_module.set_config('api_ville_url', '')
+    app_module.set_config('api_ville_token', '')
+    app_module.set_config('abuseipdb_api_key', '')
+    assert app_module.fetch_ip_reputation_data('198.51.100.10') == (None, None)

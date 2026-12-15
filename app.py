@@ -890,6 +890,64 @@ def _fetch_abuseipdb(ip, api_key):
     return payload['data']
 
 
+class ApmReputationUnavailable(Exception):
+    """L'APM ne fournit pas (encore) la reputation IP a cette application : APM non configure,
+    service non active (503), droit reputation_ip absent sur la cle (403) ou route inconnue (404).
+    Seul cas ou l'on se replie sur la cle AbuseIPDB directe — jamais quand le quota est atteint,
+    pour ne pas contourner le budget partage."""
+
+
+def _fetch_reputation_apm(ip, max_age_hours=None):
+    """Reputation d'une IP via l'APM (API Ville, /api/v1/reputation/ip/{ip}) : cle AbuseIPDB,
+    cache et quota communs a toutes les applications de la Ville (Analyse-mail, DMARC...).
+    Retourne le dict 'data' d'AbuseIPDB, tel quel (meme format que _fetch_abuseipdb). Leve
+    ApmReputationUnavailable si l'APM ne fournit pas ce service, une autre exception sinon
+    (quota atteint sans reputation connue, AbuseIPDB indisponible, reseau...)."""
+    import urllib.request
+    import urllib.parse
+    import urllib.error
+
+    api_url = (get_config('api_ville_url', '') or '').strip()
+    token = (get_config('api_ville_token', '') or '').strip()
+    if not api_url or not token:
+        raise ApmReputationUnavailable('APM non configuré (URL ou clé API Ville manquante)')
+    url = api_url.rstrip('/') + '/api/v1/reputation/ip/' + urllib.parse.quote(ip, safe='')
+    if max_age_hours:
+        url += '?' + urllib.parse.urlencode({'max_age_hours': int(max_age_hours)})
+    req = urllib.request.Request(url, headers={
+        'X-API-KEY': token, 'Accept': 'application/json', 'User-Agent': 'Analyse-Compromis/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            payload = json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode('utf-8')).get('error') or f'HTTP {e.code}'
+        except Exception:
+            detail = f'HTTP {e.code}'
+        if e.code in (403, 404, 503):
+            raise ApmReputationUnavailable(f'APM : {detail}')
+        raise RuntimeError(f'APM : {detail}')
+    if not isinstance(payload, dict) or 'data' not in payload:
+        raise RuntimeError('Réponse APM invalide')
+    return payload['data']
+
+
+def fetch_ip_reputation_data(ip):
+    """Donnees AbuseIPDB d'une IP : par l'APM en priorite (cle, cache et quota partages), a
+    defaut par la cle AbuseIPDB directe (/config), uniquement si l'APM ne fournit pas le
+    service. Retourne (data, via) avec via = 'apm' ou 'direct', ou (None, None) si aucune
+    source n'est configuree (repli heuristique). Leve une exception en cas d'echec."""
+    api_key = get_config('abuseipdb_api_key', '').strip()
+    try:
+        # Fraicheur decidee par l'APM selon la reputation (IP grillee gardee 30 j, saine revérifiee apres 24 h)
+        return _fetch_reputation_apm(ip), 'apm'
+    except ApmReputationUnavailable as e:
+        if not api_key:
+            return None, None
+        print(f"Reputation IP : APM indisponible pour ce service ({e}), repli sur la clé AbuseIPDB directe")
+    return _fetch_abuseipdb(ip, api_key), 'direct'
+
+
 def get_trusted_ip(ip):
     """Renvoie la ligne trusted_ips correspondante (id, ip, label, note...) si l'IP a ete
     declaree de confiance par un administrateur (page /admin/trusted-ips), sinon None."""
@@ -983,26 +1041,27 @@ def get_ip_reputation(ip):
                 needs_refresh = False
 
     if needs_refresh:
-        api_key = get_config('abuseipdb_api_key', '').strip()
         now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         update_fields = {'reputation_checked_at': now_iso}
-        if api_key:
-            try:
-                data = _fetch_abuseipdb(ip, api_key)
-                update_fields.update({
-                    'abuse_score': data.get('abuseConfidenceScore'),
-                    'usage_type': data.get('usageType') or '',
-                    'ip_domain': data.get('domain') or '',
-                    'total_reports': data.get('totalReports'),
-                    'is_whitelisted': bool(data.get('isWhitelisted')),
-                    'last_reported_at': data.get('lastReportedAt') or '',
-                    'reputation_source': 'abuseipdb',
-                })
-                if data.get('isTor'):
-                    update_fields['is_vpn'] = True
-            except Exception as e:
-                print(f"Erreur reputation AbuseIPDB pour {ip}: {e}")
-                update_fields['reputation_source'] = 'abuseipdb_error'
+        try:
+            data, _via = fetch_ip_reputation_data(ip)
+        except Exception as e:
+            print(f"Erreur reputation AbuseIPDB pour {ip}: {e}")
+            data, _via = None, 'error'
+        if _via == 'error':
+            update_fields['reputation_source'] = 'abuseipdb_error'
+        elif data is not None:
+            update_fields.update({
+                'abuse_score': data.get('abuseConfidenceScore'),
+                'usage_type': data.get('usageType') or '',
+                'ip_domain': data.get('domain') or '',
+                'total_reports': data.get('totalReports'),
+                'is_whitelisted': bool(data.get('isWhitelisted')),
+                'last_reported_at': data.get('lastReportedAt') or '',
+                'reputation_source': 'abuseipdb',
+            })
+            if data.get('isTor'):
+                update_fields['is_vpn'] = True
         else:
             update_fields['reputation_source'] = 'heuristic'
             # Sans cle AbuseIPDB, meilleur effort pour distinguer un hebergeur/datacenter
@@ -6851,14 +6910,14 @@ def test_teams_webhook():
 @app.route('/api/test-abuseipdb')
 @admin_required
 def test_abuseipdb():
-    api_key = get_config('abuseipdb_api_key', '').strip()
-    if not api_key:
-        return jsonify({'success': False, 'message': 'Clé AbuseIPDB non configurée'})
     try:
         # 1.1.1.1 (Cloudflare) : IP stable et publique, pratique pour un test de connexion.
-        data = _fetch_abuseipdb('1.1.1.1', api_key)
+        data, via = fetch_ip_reputation_data('1.1.1.1')
+        if data is None:
+            return jsonify({'success': False, 'message': "Ni l'APM ni une clé AbuseIPDB ne sont configurés"})
+        origine = "par l'APM (clé, cache et quota partagés)" if via == 'apm' else 'en direct, avec la clé AbuseIPDB de cette application'
         return jsonify({'success': True, 'message': (
-            f"Connexion à AbuseIPDB réussie — score d'abus pour 1.1.1.1 : "
+            f"Réputation obtenue {origine} — score d'abus pour 1.1.1.1 : "
             f"{data.get('abuseConfidenceScore')}/100 ({data.get('usageType') or 'type inconnu'})")})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
